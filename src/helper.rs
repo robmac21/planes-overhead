@@ -685,10 +685,19 @@ fn place_name(lat: f64, lon: f64) -> Option<String> {
 // ---------------------------------------------------------------- GPS
 
 /// --locate [DEVICE] [BAUD]: a fix from gpsd if it runs, else NMEA straight
-/// from a serial GPS (USB dongles show up as ttyACM0 or ttyUSB0).
+/// from a serial GPS: a USB dongle (ttyACM0 or ttyUSB0), or an M5Stack Cap
+/// such as the Cap LoRa-1262 on the top header (ttyS0, 115200).
 fn locate(device: &str, baud: &str) -> Result<(), String> {
-    let baud: u32 = baud.parse().unwrap_or(9600);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    // The speed set in planes.conf first, then the usual ones: 115200 for
+    // M5Stack's Cap LoRa-1262 GNSS, 9600 for most others.
+    let mut bauds: Vec<u32> = Vec::new();
+    for b in baud.parse::<u32>().ok().filter(|b| *b > 0).into_iter().chain(BAUDS) {
+        if !bauds.contains(&b) {
+            bauds.push(b);
+        }
+    }
+    // A Cap's GPS powers up cold each time: the first fix takes 25 s or more.
+    let deadline = Instant::now() + Duration::from_secs(90);
     say(&["status", "Looking for a GPS receiver"]);
 
     let mut fix = gpsd(deadline);
@@ -701,18 +710,40 @@ fn locate(device: &str, baud: &str) -> Result<(), String> {
                 "/dev/ttyUSB0",
                 "/dev/ttyUSB1",
                 "/dev/serial0",
+                "/dev/ttyAMA0",
+                "/dev/ttyS0",
             ]
             .iter()
             .filter(|d| Path::new(d).exists())
             .map(|d| d.to_string())
-            .collect()
+            // serial0 is a link to ttyAMA0 or ttyS0: try that port once.
+            .fold(Vec::new(), |mut v: Vec<String>, d| {
+                let real = std::fs::canonicalize(&d).unwrap_or_else(|_| PathBuf::from(&d));
+                if !v
+                    .iter()
+                    .any(|x| std::fs::canonicalize(x).unwrap_or_else(|_| PathBuf::from(x)) == real)
+                {
+                    v.push(d);
+                }
+                v
+            })
         } else {
             vec![device.to_string()]
         };
         for d in devices {
             tried.push(d.clone());
+            // The top header's 5 V is off until something turns it on.
+            let powered = is_header_uart(&d) && cap_power(true);
+            if powered {
+                say(&["status", "Powering the Cap's GPS"]);
+                std::thread::sleep(Duration::from_millis(1500));
+            }
             say(&["status", &format!("Waiting for a GPS fix on {d}")]);
-            match serial_fix(&d, baud, deadline) {
+            let got = serial_fix(&d, &bauds, deadline);
+            if powered {
+                cap_power(false);
+            }
+            match got {
                 Ok(Some(f)) => {
                     fix = Some(f);
                     break;
@@ -742,6 +773,26 @@ fn locate(device: &str, baud: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The UART on the top header, where Caps sit: GPIO14/15, ttyS0 on Gh0st OS
+/// (which makes no /dev/serial0 link).
+fn is_header_uart(dev: &str) -> bool {
+    let real = std::fs::canonicalize(dev).unwrap_or_else(|_| PathBuf::from(dev));
+    let name = real.to_string_lossy();
+    dev.ends_with("serial0") || name.ends_with("ttyS0") || name.ends_with("ttyAMA0")
+}
+
+/// Turns the top header's 5 V on or off (M5Stack's `ext_5v_out` switch,
+/// writable by the gpio group). Returns true when `on` turned it on, so it
+/// can go back off once the fix is in.
+fn cap_power(on: bool) -> bool {
+    let p = Path::new("/sys/class/leds/ext_5v_out/brightness");
+    let was_on = std::fs::read_to_string(p).map(|s| s.trim() != "0").unwrap_or(true);
+    if on && was_on {
+        return false;
+    }
+    std::fs::write(p, if on { "1" } else { "0" }).is_ok() && on
+}
+
 /// Asks gpsd on localhost:2947 for a 2D or 3D fix.
 fn gpsd(deadline: Instant) -> Option<(f64, f64)> {
     let addr: SocketAddr = "127.0.0.1:2947".parse().ok()?;
@@ -766,13 +817,17 @@ fn gpsd(deadline: Instant) -> Option<(f64, f64)> {
 /// Reads NMEA from a serial device until a valid RMC or GGA fix, or the
 /// deadline. A thread reads, since a silent port would block forever; the
 /// helper exits when done, which ends it.
-fn serial_fix(dev: &str, baud: u32, deadline: Instant) -> Result<Option<(f64, f64)>, String> {
-    // Raw mode at the receiver's speed; USB CDC devices ignore the speed.
-    let _ = Command::new("stty")
-        .args(["-F", dev, &baud.to_string(), "raw", "-echo"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+fn serial_fix(dev: &str, bauds: &[u32], deadline: Instant) -> Result<Option<(f64, f64)>, String> {
+    let stty = |baud: u32| {
+        Command::new("stty")
+            .args(["-F", dev, &baud.to_string(), "raw", "-echo"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    stty(bauds.first().copied().unwrap_or(9600));
     let f = std::fs::File::open(dev).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!("No permission to read {dev}. Run: sudo usermod -aG dialout $USER, then reboot")
@@ -788,31 +843,98 @@ fn serial_fix(dev: &str, baud: u32, deadline: Instant) -> Result<Option<(f64, f6
             }
         }
     });
-    let mut heard = false;
+
+    // Find the speed: the one where whole NMEA sentences with good
+    // checksums come through. A wrong speed gives only noise. USB receivers
+    // ignore the speed and answer at the first.
+    let mut found = None;
+    'speeds: for &baud in bauds {
+        if Instant::now() >= deadline {
+            break;
+        }
+        stty(baud);
+        while rx.try_recv().is_ok() {}
+        let until = (Instant::now() + Duration::from_millis(2500)).min(deadline);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(left) {
+                Ok(line) if nmea_valid(line.trim()) => {
+                    found = Some(baud);
+                    break 'speeds;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'speeds,
+            }
+        }
+    }
+    let Some(baud) = found else {
+        if serial_console(dev) {
+            return Err(format!(
+                "{dev} is the serial console, so the GPS can't use it. Turn the console off: \
+                 sudo raspi-config > Interface Options > Serial Port: login shell No, hardware Yes; then reboot"
+            ));
+        }
+        return Ok(None);
+    };
+    say(&[
+        "status",
+        &format!("GPS found on {dev} at {baud} baud; waiting for satellites"),
+    ]);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        // A port that says nothing for 6 s has no GPS on it.
-        let wait = if heard { left } else { left.min(Duration::from_secs(6)) };
-        match rx.recv_timeout(wait) {
+        match rx.recv_timeout(left) {
             Ok(line) => {
-                let line = line.trim();
-                if line.starts_with('$') {
-                    if !heard {
-                        heard = true;
-                        say(&["status", &format!("GPS found on {dev}; waiting for satellites")]);
-                    }
-                    if let Some(fix) = nmea_fix(line) {
-                        return Ok(Some(fix));
-                    }
+                if let Some(fix) = nmea_fix(line.trim()) {
+                    return Ok(Some(fix));
                 }
             }
             Err(_) => break,
         }
     }
     Ok(None)
+}
+
+/// The usual speeds of NMEA receivers, most likely first.
+const BAUDS: [u32; 6] = [115200, 9600, 38400, 57600, 4800, 19200];
+
+/// A whole NMEA sentence with a checksum that matches.
+pub fn nmea_valid(line: &str) -> bool {
+    let Some(body) = line.strip_prefix('$') else {
+        return false;
+    };
+    let Some((data, sum)) = body.split_once('*') else {
+        return false;
+    };
+    let Some(want) = sum.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+        return false;
+    };
+    data.len() >= 5 && data.is_ascii() && data.bytes().fold(0u8, |a, b| a ^ b) == want
+}
+
+/// True when the kernel's boot line puts a login console on this port.
+fn serial_console(dev: &str) -> bool {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return false;
+    };
+    let real = std::fs::canonicalize(dev).unwrap_or_else(|_| PathBuf::from(dev));
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    cmdline
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("console="))
+        .any(|c| {
+            let port = c.split(',').next().unwrap_or("");
+            port == name || (port == "serial0" && dev.ends_with("serial0"))
+        })
 }
 
 /// A position from one NMEA sentence: RMC with status A, or GGA with a fix.
@@ -864,6 +986,14 @@ mod tests {
         let (la, lo) = nmea_fix(rmc).unwrap();
         assert!((la - 48.1173).abs() < 1e-4 && (lo - 11.516_666).abs() < 1e-4);
         assert!(nmea_fix("$GPRMC,123519,V,,,,,,,230394,,*00").is_none());
+        assert!(nmea_valid(rmc));
+        assert!(
+            nmea_valid("$GNGGA,000000.000,,,,,0,00,25.5,,,,,,*7C")
+                == ("GNGGA,000000.000,,,,,0,00,25.5,,,,,,".bytes().fold(0u8, |a, b| a ^ b) == 0x7C)
+        );
+        assert!(!nmea_valid("$GPRMC,123519,A,4807.038*00"));
+        assert!(!nmea_valid("\u{fffd}$\u{fffd}x*1"));
+        assert!(!nmea_valid("garbage"));
     }
 
     #[test]

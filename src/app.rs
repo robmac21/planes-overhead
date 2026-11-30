@@ -214,7 +214,10 @@ pub struct App {
     /// Zoom and top-left of the map in `map_px`.
     map_key: Option<(u8, i64, i64)>,
     map_new: Option<(Vec<u16>, i64, i64)>,
-    map_job_z: u8,
+    /// Zoom and top-left the running map job is drawing.
+    map_job_key: (u8, i64, i64),
+    /// A map that failed to download: not tried again until Reload.
+    map_failed: Option<(u8, i64, i64)>,
     map_err: Option<String>,
 }
 
@@ -253,7 +256,8 @@ impl App {
             map_px: None,
             map_key: None,
             map_new: None,
-            map_job_z: 0,
+            map_job_key: (0, 0, 0),
+            map_failed: None,
             map_err: None,
         }
     }
@@ -369,7 +373,7 @@ impl App {
         let Some((lat, lon)) = self.cfg.location() else { return };
         let z = self.zoom();
         let (x0, y0) = geo::origin(lat, lon, z);
-        if self.map_key == Some((z, x0, y0)) {
+        if self.map_key == Some((z, x0, y0)) || self.map_failed == Some((z, x0, y0)) {
             return;
         }
         let exe = exe();
@@ -377,7 +381,7 @@ impl App {
         let cache = self.cache();
         self.map_new = None;
         self.map_err = None;
-        self.map_job_z = z;
+        self.map_job_key = (z, x0, y0);
         self.map_job = Some(cx.spawn(&[
             exe.as_str(),
             "--map",
@@ -449,11 +453,11 @@ impl App {
             self.trails.clear();
             self.loaded = false;
             self.pinned = None;
-            self.map_px = None;
-            self.map_key = None;
-            self.load_map(cx);
             self.fetch(cx);
         }
+        // Even a small move shifts the map a few pixels: draw it again for
+        // the new centre. The old one stays up, shifted, until it's ready.
+        self.load_map(cx);
         self.schedule(cx);
     }
 
@@ -544,10 +548,18 @@ impl App {
         let sel = self.sel();
         let c = ui.canvas();
 
-        // The map, or a plain background until it comes.
-        match &self.map_px {
-            Some(px) if self.cfg.map && self.map_key == Some((z, x0, y0)) => {
-                c.blit565(a.x, a.y, W as i32, H as i32, W, px)
+        // The map, or a plain background until it comes. A map drawn for a
+        // slightly different centre at this zoom (home just moved) is shown
+        // shifted into place while the new one is made.
+        match (&self.map_px, self.map_key) {
+            (Some(px), Some((mz, mx0, my0))) if self.cfg.map && mz == z => {
+                let (dx, dy) = (mx0 - x0, my0 - y0);
+                if (dx, dy) != (0, 0) {
+                    c.fill(a, t.c.bg);
+                }
+                if dx.abs() < W as i64 && dy.abs() < H as i64 {
+                    c.blit565(a.x + dx as i32, a.y + dy as i32, W as i32, H as i32, W, px)
+                }
             }
             _ => c.fill(a, t.c.bg),
         }
@@ -1076,6 +1088,7 @@ impl Page for App {
                     self.ask_place(cx);
                 } else {
                     self.fails = 0;
+                    self.map_failed = None;
                     self.load_map(cx);
                     self.fetch(cx);
                     self.schedule(cx);
@@ -1100,6 +1113,7 @@ impl Page for App {
             C_MAP => {
                 self.cfg.map = !self.cfg.map;
                 self.cfg.save(&self.dir);
+                self.map_failed = None;
                 self.load_map(cx);
             }
             C_AWAKE => {
@@ -1296,9 +1310,12 @@ impl Page for App {
                     self.map_job = None;
                     if let Some((px, x0, y0)) = self.map_new.take() {
                         self.map_px = Some(px);
-                        self.map_key = Some((self.map_job_z, x0, y0));
-                    } else if let Some(e) = &self.map_err {
-                        cx.toast(e);
+                        self.map_key = Some((self.map_job_key.0, x0, y0));
+                    } else {
+                        self.map_failed = Some(self.map_job_key);
+                        if let Some(e) = &self.map_err {
+                            cx.toast(e);
+                        }
                     }
                     // Range or home changed while it was drawing.
                     self.load_map(cx);
@@ -1318,6 +1335,10 @@ impl Page for App {
 
     fn network_changed(&mut self, cx: &mut Cx) {
         // Back online after a failure: try again by itself.
+        self.map_failed = None;
+        if self.cfg.location().is_some() {
+            self.load_map(cx);
+        }
         if self.poll_err.is_some() && self.cfg.location().is_some() {
             self.fails = 0;
             self.load_map(cx);

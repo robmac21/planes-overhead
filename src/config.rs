@@ -11,7 +11,7 @@
 //!   ground=0            1 = also show aircraft on the ground
 //!   awake=0             1 = keep the screen on while the app is in front
 //!   gps_device=         empty: try gpsd, then /dev/ttyACM0, ttyUSB0, serial0
-//!   gps_baud=9600       serial speed of a GPS receiver that speaks NMEA
+//!   gps_baud=0          serial speed of an NMEA GPS; 0 finds it by itself
 
 use crate::geo::RANGES;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ impl Default for Config {
             ground: false,
             awake: false,
             gps_device: String::new(),
-            gps_baud: 9600,
+            gps_baud: 0,
         }
     }
 }
@@ -86,7 +86,7 @@ impl Config {
                 "ground" => c.ground = flag(v),
                 "awake" => c.awake = flag(v),
                 "gps_device" => c.gps_device = v.to_string(),
-                "gps_baud" => c.gps_baud = v.parse().unwrap_or(9600),
+                "gps_baud" => c.gps_baud = v.parse().unwrap_or(0),
                 _ => {}
             }
         }

@@ -69,6 +69,16 @@ nearest. A route shows only when it fits where the plane actually is:
 route databases list the route a flight number usually flies, which is
 often out of date.
 
+## GPS
+
+Planes Overhead works with M5Stack's **Cap LoRa-1262** (or Cap LoRa868)
+on the top connector, which talks NMEA on the main serial port
+(`/dev/serial0`) at 115200 baud, as well as USB GPS dongles (`ttyACM0`,
+`ttyUSB0`) and anything `gpsd` already runs. It finds the port and the
+speed by itself. If it says it has no permission to read the port:
+`sudo usermod -aG dialout $USER`, then reboot. A GPS needs sky: by a
+window or outside.
+
 ## Settings
 
 `~/.local/share/planes-overhead/planes.conf`:
@@ -81,7 +91,7 @@ labels=1            # callsigns beside the nearest planes
 ground=0            # 1 = also show aircraft on the ground
 awake=0             # 1 = keep the screen on while in front
 gps_device=         # empty = try gpsd, ttyACM0/1, ttyUSB0/1, serial0
-gps_baud=9600       # for serial receivers that aren't USB
+gps_baud=0          # 0 finds the speed; or set it, e.g. 115200
 ```
 
 ## How it works
