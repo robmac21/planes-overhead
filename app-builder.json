@@ -1,0 +1,45 @@
+{
+  "package_name": "planes-overhead",
+  "version": "0.1.0",
+  "app_name": "Planes Overhead",
+  "bin_name": "planes-overhead",
+  "description": "Live flights around your house on the CardputerZero",
+  "store": {
+    "summary": "A live radar of the planes over your house, with routes",
+    "description": "Shows the planes around your house on a radar over a dark map, refreshed every few seconds, with trails, callsigns and range rings from 3 to 50 nautical miles. Tab lists the nearest flights; Enter shows one flight's route, altitude, speed, heading, aircraft type, registration and squawk. Airlines show yellow, general aviation white and military red; a plane in an emergency gets a red ring and sounds an alert. Finds home with a GPS receiver (USB or serial NMEA, or gpsd) or a city, ZIP code or lat,lon you type. No accounts or API keys: flights from adsb.lol (adsb.fi as a fallback), routes from adsbdb.com, map © OpenStreetMap contributors. Settings live in ~/.local/share/planes-overhead/planes.conf.",
+    "categories": [
+      "Lifestyle"
+    ],
+    "screenshots": [
+      "screenshots/radar.png",
+      "screenshots/list.png"
+    ],
+    "icon": "packaging/icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/robmac21/planes-overhead",
+    "author": {
+      "github": "robmac21",
+      "display_name": "robmac21"
+    },
+    "share_code": "PLNS",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": false
+    },
+    "locales": {
+      "zh-CN": {
+        "title": "Planes Overhead",
+        "summary": "您家上空飞机的实时雷达，附带航线信息"
+      },
+      "ja": {
+        "title": "Planes Overhead",
+        "summary": "自宅上空を飛ぶ飛行機のライブレーダーと航路"
+      }
+    }
+  }
+}

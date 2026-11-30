@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Planes Overhead
+Comment=Live flights around your house
+Exec=/usr/bin/planes-overhead
+Icon=/usr/share/APPLaunch/share/images/planes-overhead.png

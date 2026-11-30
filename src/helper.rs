@@ -1,0 +1,893 @@
+//! Blocking work, run as a child process of the UI (`cx.spawn`), so the UI
+//! never waits. Downloads go through `curl` and the map through `ffmpeg`,
+//! both already on Gh0st OS, so the app links no TLS or image library.
+//!
+//! Output lines (tab separated):
+//!   status <text>                           progress, for the UI to show
+//!   loc    <lat> <lon> <name>               from --locate / --geocode
+//!   ac     <hex> <callsign> <reg> <type> <model> <lat> <lon> <alt ft|gnd>
+//!          <speed kt> <track|-> <vertical fpm> <squawk> <military 0|1>
+//!          <distance nm> <bearing> <ADS-B category>   from --planes, nearest first
+//!   src    <name>                           which feed --planes used
+//!   route  <callsign> <airline> <from> <from city> <from lat> <from lon>
+//!          <to> <to city> <to lat> <to lon> from --route
+//!   noroute <callsign>                      --route: the database has none
+//!   map    <file> <x0> <y0>                 from --map: 320x170 RGB565
+//!   err    <message>                        on failure
+
+use crate::geo::{dist_bearing, origin, world_px, FRAME_H, FRAME_W, TILE};
+use crate::json::{self, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const UA: &str = "planes-overhead/0.1 (+https://github.com/robmac21/planes-overhead)";
+
+pub fn main(args: &[String]) -> i32 {
+    let a = |i: usize| args.get(i).map(|s| s.as_str()).unwrap_or("");
+    let result = match a(0) {
+        "--planes" => planes(a(1), a(2), a(3), a(4)),
+        "--route" => route(a(1)),
+        "--map" => map(a(1), a(2), a(3), a(4)),
+        "--geocode" => geocode(&args[1..].join(" ")),
+        "--locate" => locate(a(1), a(2)),
+        other => Err(format!("unknown option {other}")),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            say(&["err", &e]);
+            1
+        }
+    }
+}
+
+
+/// Prints one protocol line. Tabs and newlines would break it.
+fn say(fields: &[&str]) {
+    let parts: Vec<String> = fields.iter().map(|f| f.replace(['\t', '\n', '\r'], " ")).collect();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", parts.join("\t"));
+    let _ = out.flush();
+}
+
+fn num(s: &str, what: &str) -> Result<f64, String> {
+    s.trim().parse::<f64>().map_err(|_| format!("bad {what}: {s}"))
+}
+
+// ---------------------------------------------------------------- downloads
+
+/// GET one URL with curl. Errors read like curl's own, shortened.
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--compressed",
+            "--max-time",
+            "20",
+            "--retry",
+            "1",
+            "-A",
+            UA,
+            url,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("curl is missing ({e})"))?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim().trim_start_matches("curl: ");
+    Err(match out.status.code() {
+        Some(6) | Some(7) => "No internet connection".to_string(),
+        Some(28) => "The server timed out".to_string(),
+        _ if err.contains("429") => "The server is busy (too many requests); trying again soon".to_string(),
+        _ if err.is_empty() => "Download failed".to_string(),
+        _ => format!("Download failed: {err}"),
+    })
+}
+
+fn fetch_json(url: &str) -> Result<Value, String> {
+    json::parse(&fetch(url)?).map_err(|_| "The weather service sent an unreadable reply".to_string())
+}
+
+fn is_png(path: &Path) -> bool {
+    let mut head = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map(|_| head == *b"\x89PNG\r\n\x1a\n")
+        .unwrap_or(false)
+}
+
+/// Downloads many files with one curl, two at a time (OpenStreetMap's tile
+/// policy asks for no more). A file lands under
+/// its name only once it is a whole PNG, so a failed or partial download
+/// never poisons the cache.
+fn fetch_pngs(jobs: &[(String, PathBuf)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let pid = std::process::id();
+    let mut args: Vec<String> = [
+        "-fsS",
+        "--parallel",
+        "--parallel-max",
+        "2",
+        "--max-time",
+        "30",
+        "--retry",
+        "2",
+        "-A",
+        UA,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut parts = Vec::new();
+    for (url, path) in jobs {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let part = path.with_extension(format!("part{pid}"));
+        args.push(url.clone());
+        args.push("-o".into());
+        args.push(part.to_string_lossy().into_owned());
+        parts.push((part, path));
+    }
+    let _ = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for (part, path) in parts {
+        if is_png(&part) {
+            let _ = std::fs::rename(&part, path);
+        } else {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+}
+
+/// Percent-encodes a query value.
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- map math
+
+/// The tiles under a frame centred on (lat, lon): the first tile's column
+/// and row, how many of each, and where the frame starts inside them.
+#[derive(Debug, PartialEq)]
+pub struct View {
+    pub z: u8,
+    pub tx0: i64,
+    pub ty0: i64,
+    pub cols: i64,
+    pub rows: i64,
+    pub off_x: i64,
+    pub off_y: i64,
+    /// The location on the frame.
+    pub mark_x: i64,
+    pub mark_y: i64,
+    /// The frame's top-left in world pixels: names the cached frames.
+    pub px0: i64,
+    pub py0: i64,
+}
+
+pub fn view(lat: f64, lon: f64, z: u8) -> View {
+    let (wx, wy) = world_px(lat, lon, z);
+    let px0 = (wx - (FRAME_W / 2) as f64).round() as i64;
+    let py0 = (wy - (FRAME_H / 2) as f64).round() as i64;
+    let tx0 = px0.div_euclid(TILE);
+    let ty0 = py0.div_euclid(TILE);
+    let off_x = px0 - tx0 * TILE;
+    let off_y = py0 - ty0 * TILE;
+    View {
+        z,
+        tx0,
+        ty0,
+        cols: (off_x + FRAME_W + TILE - 1) / TILE,
+        rows: (off_y + FRAME_H + TILE - 1) / TILE,
+        off_x,
+        off_y,
+        mark_x: (wx - px0 as f64).round() as i64,
+        mark_y: (wy - py0 as f64).round() as i64,
+        px0,
+        py0,
+    }
+}
+
+impl View {
+    /// Each tile in reading order: (x, y), x wrapped round the world, or
+    /// None above the top or below the bottom of the map.
+    pub fn tiles(&self) -> Vec<Option<(i64, i64)>> {
+        let n = 1i64 << self.z;
+        let mut out = Vec::new();
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let y = self.ty0 + r;
+                out.push((0..n).contains(&y).then(|| ((self.tx0 + c).rem_euclid(n), y)));
+            }
+        }
+        out
+    }
+}
+
+/// A 256x256 tile of one colour, made once.
+fn plain_tile(cache: &Path, name: &str, colour: &str) -> Result<PathBuf, String> {
+    let p = cache.join(name);
+    if !is_png(&p) {
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("color=c={colour}:s=256x256,format=rgba"))
+            .args(["-frames:v", "1"])
+            .arg(&p)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err("ffmpeg is missing or failed".into());
+        }
+    }
+    Ok(p)
+}
+
+/// The xstack layout for a grid of 256-pixel tiles.
+pub fn layout(cols: i64, rows: i64) -> String {
+    let mut cells = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            cells.push(format!("{}_{}", c * TILE, r * TILE));
+        }
+    }
+    cells.join("|")
+}
+
+// ---------------------------------------------------------------- planes
+
+/// The feeds, both free with no key and both in ADSBExchange's v2 format.
+/// adsb.fi asks for no more than one request a second.
+const FEEDS: [(&str, &str); 2] = [
+    ("adsb.lol", "https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{nm}"),
+    ("adsb.fi", "https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}"),
+];
+
+/// One aircraft from a feed's `ac` list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ac {
+    pub hex: String,
+    pub call: String,
+    pub reg: String,
+    pub typ: String,
+    pub model: String,
+    pub lat: f64,
+    pub lon: f64,
+    /// Feet, barometric; None on the ground.
+    pub alt: Option<i64>,
+    pub gs: f64,
+    pub track: Option<f64>,
+    pub vrate: i64,
+    pub squawk: String,
+    pub military: bool,
+    /// ADS-B emitter category: A1 light ... A7 rotorcraft.
+    pub category: String,
+    pub dist: f64,
+    pub bearing: f64,
+}
+
+/// The aircraft in a feed reply that have a position, nearest first.
+pub fn parse_feed(v: &Value, home_lat: f64, home_lon: f64) -> Vec<Ac> {
+    let s = |x: &Value| x.as_str().map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut out: Vec<Ac> = v["ac"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|a| {
+            let (lat, lon) = (a["lat"].as_f64()?, a["lon"].as_f64()?);
+            let ground = a["alt_baro"].as_str() == Some("ground");
+            let alt = if ground {
+                None
+            } else {
+                Some(a["alt_baro"].as_f64().or(a["alt_geom"].as_f64())?.round() as i64)
+            };
+            let (dist, bearing) = dist_bearing(home_lat, home_lon, lat, lon);
+            Some(Ac {
+                hex: s(&a["hex"]).trim_start_matches('~').to_uppercase(),
+                call: s(&a["flight"]),
+                reg: s(&a["r"]),
+                typ: s(&a["t"]),
+                model: s(&a["desc"]),
+                lat,
+                lon,
+                alt,
+                gs: a["gs"].as_f64().unwrap_or(0.0),
+                track: a["track"].as_f64().or(a["true_heading"].as_f64()),
+                vrate: a["baro_rate"]
+                    .as_f64()
+                    .or(a["geom_rate"].as_f64())
+                    .unwrap_or(0.0)
+                    .round() as i64,
+                squawk: s(&a["squawk"]),
+                military: (a["dbFlags"].as_f64().unwrap_or(0.0) as i64) & 1 != 0,
+                category: s(&a["category"]),
+                dist,
+                bearing,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    out
+}
+
+/// --planes LAT LON RANGE_NM [preferred feed]
+fn planes(lat: &str, lon: &str, range: &str, prefer: &str) -> Result<(), String> {
+    let (lat, lon) = (num(lat, "latitude")?, num(lon, "longitude")?);
+    // The screen is wider than the rings: ask for the corners too.
+    let range: f64 = range.parse().unwrap_or(10.0);
+    let nm = (range * 1.9).ceil().clamp(3.0, 250.0) as i64;
+    let mut order: Vec<&(&str, &str)> = FEEDS.iter().collect();
+    if let Some(i) = FEEDS.iter().position(|(n, _)| *n == prefer) {
+        order.swap(0, i);
+    }
+    let mut last = String::new();
+    for (name, url) in order {
+        let url = url
+            .replace("{lat}", &format!("{lat:.4}"))
+            .replace("{lon}", &format!("{lon:.4}"))
+            .replace("{nm}", &nm.to_string());
+        let v = match fetch_json(&url) {
+            Ok(v) if v["ac"].as_array().is_some() => v,
+            Ok(_) => {
+                last = format!("{name} sent no aircraft list");
+                continue;
+            }
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        for a in parse_feed(&v, lat, lon) {
+            let alt = a.alt.map(|x| x.to_string()).unwrap_or_else(|| "gnd".into());
+            let track = a.track.map(|t| format!("{t:.0}")).unwrap_or_else(|| "-".into());
+            say(&[
+                "ac",
+                &a.hex,
+                &a.call,
+                &a.reg,
+                &a.typ,
+                &a.model,
+                &format!("{:.5}", a.lat),
+                &format!("{:.5}", a.lon),
+                &alt,
+                &format!("{:.0}", a.gs),
+                &track,
+                &a.vrate.to_string(),
+                &a.squawk,
+                if a.military { "1" } else { "0" },
+                &format!("{:.2}", a.dist),
+                &format!("{:.0}", a.bearing),
+                &a.category,
+            ]);
+        }
+        say(&["src", name]);
+        return Ok(());
+    }
+    Err(if last.is_empty() { "No flight data".into() } else { last })
+}
+
+/// --route CALLSIGN: where a flight usually goes, from adsbdb.com.
+fn route(cs: &str) -> Result<(), String> {
+    let cs = cs.trim();
+    if cs.is_empty() || !cs.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        say(&["noroute", cs]);
+        return Ok(());
+    }
+    let out = Command::new("curl")
+        .args(["-sS", "--compressed", "--max-time", "15", "-A", UA, "-w", "\n%{http_code}"])
+        .arg(format!("https://api.adsbdb.com/v0/callsign/{cs}"))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("curl is missing ({e})"))?;
+    let body = String::from_utf8_lossy(&out.stdout);
+    let (body, code) = body.rsplit_once('\n').unwrap_or(("", ""));
+    match code.trim() {
+        "200" => {}
+        // adsbdb doesn't know this callsign: say so, so it isn't asked again.
+        "404" => {
+            say(&["noroute", cs]);
+            return Ok(());
+        }
+        _ => return Err("Route lookup failed".into()),
+    }
+    let v = json::parse(body.as_bytes()).map_err(|_| "Route lookup sent an unreadable reply".to_string())?;
+    let fr = &v["response"]["flightroute"];
+    let (o, d) = (&fr["origin"], &fr["destination"]);
+    if o.is_null() || d.is_null() {
+        say(&["noroute", cs]);
+        return Ok(());
+    }
+    let s = |x: &Value| x.as_str().map(|s| s.trim().to_string()).unwrap_or_default();
+    let code = |ap: &Value| {
+        let i = s(&ap["iata_code"]);
+        if i.is_empty() {
+            s(&ap["icao_code"])
+        } else {
+            i
+        }
+    };
+    let city = |ap: &Value| {
+        let c = s(&ap["municipality"]);
+        if c.is_empty() {
+            s(&ap["name"])
+        } else {
+            c
+        }
+    };
+    let f = |x: &Value| format!("{:.4}", x.as_f64().unwrap_or(0.0));
+    say(&[
+        "route",
+        cs,
+        &s(&fr["airline"]["name"]),
+        &code(o),
+        &city(o),
+        &f(&o["latitude"]),
+        &f(&o["longitude"]),
+        &code(d),
+        &city(d),
+        &f(&d["latitude"]),
+        &f(&d["longitude"]),
+    ]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- map
+
+/// --map LAT LON ZOOM CACHE_DIR: the OpenStreetMap map around home,
+/// darkened so planes stand out, as one 320x170 RGB565 file. Made once per
+/// place and zoom; the map doesn't change.
+fn map(lat: &str, lon: &str, z: &str, cache: &str) -> Result<(), String> {
+    let (lat, lon) = (num(lat, "latitude")?, num(lon, "longitude")?);
+    let z: u8 = z.parse().unwrap_or(9).clamp(3, 15);
+    let cache = PathBuf::from(cache);
+    std::fs::create_dir_all(cache.join("frames")).map_err(|e| format!("Can't write the cache: {e}"))?;
+    let v = view(lat, lon, z);
+    debug_assert_eq!((v.px0, v.py0), origin(lat, lon, z));
+    let out = cache.join(format!("frames/osm_{z}_{}_{}.565", v.px0, v.py0));
+    if !out.exists() {
+        let tiles = v.tiles();
+        let blank = plain_tile(&cache, "blank.png", "0x0e1116")?;
+        let path = |x: i64, y: i64| cache.join(format!("maps/osm/{z}/{x}/{y}.png"));
+        let want: Vec<(String, PathBuf)> = tiles
+            .iter()
+            .flatten()
+            .filter(|(x, y)| !path(*x, *y).exists())
+            .map(|&(x, y)| (format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png"), path(x, y)))
+            .collect();
+        if !want.is_empty() {
+            say(&["status", &format!("Downloading {} map pieces", want.len())]);
+            fetch_pngs(&want);
+        }
+        let base: Vec<PathBuf> = tiles
+            .iter()
+            .map(|xy| match xy {
+                Some((x, y)) if path(*x, *y).exists() => path(*x, *y),
+                _ => blank.clone(),
+            })
+            .collect();
+        if base.iter().all(|p| *p == blank) {
+            return Err("Couldn't download the map".into());
+        }
+        compose(&v, &base, &out)?;
+    }
+    say(&["map", &out.to_string_lossy(), &v.px0.to_string(), &v.py0.to_string()]);
+    Ok(())
+}
+
+/// Stitches the tiles, darkens them, cuts out the frame and writes it as
+/// raw RGB565, ready for blit565.
+fn compose(v: &View, base: &[PathBuf], out: &Path) -> Result<(), String> {
+    let n = base.len();
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for p in base {
+        args.push("-i".into());
+        args.push(p.to_string_lossy().into_owned());
+    }
+    let ins: String = (0..n).map(|i| format!("[{i}]")).collect();
+    // OpenStreetMap is a light map: invert it and turn the hues back, the
+    // usual "dark mode" trick, then dim it well below the planes.
+    let graph = format!(
+        "{ins}xstack=inputs={n}:layout={},format=rgb24,negate,hue=h=180:s=0.35,\
+         eq=brightness=-0.04:contrast=0.7,crop={FRAME_W}:{FRAME_H}:{}:{},format=rgb565le",
+        layout(v.cols, v.rows),
+        v.off_x,
+        v.off_y
+    );
+    let tmp = out.with_extension(format!("part{}", std::process::id()));
+    args.extend([
+        "-filter_complex".into(),
+        graph,
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "rawvideo".into(),
+    ]);
+    args.push(tmp.to_string_lossy().into_owned());
+    let ok = Command::new("ffmpeg")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if ok && size == (FRAME_W * FRAME_H * 2) as u64 {
+        std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        Err("ffmpeg couldn't draw the map".into())
+    }
+}
+
+
+// ---------------------------------------------------------------- places
+
+#[rustfmt::skip]
+const STATES: [(&str, &str); 51] = [
+    ("AL", "Alabama"), ("AK", "Alaska"), ("AZ", "Arizona"), ("AR", "Arkansas"), ("CA", "California"),
+    ("CO", "Colorado"), ("CT", "Connecticut"), ("DE", "Delaware"), ("DC", "District of Columbia"),
+    ("FL", "Florida"), ("GA", "Georgia"), ("HI", "Hawaii"), ("ID", "Idaho"), ("IL", "Illinois"),
+    ("IN", "Indiana"), ("IA", "Iowa"), ("KS", "Kansas"), ("KY", "Kentucky"), ("LA", "Louisiana"),
+    ("ME", "Maine"), ("MD", "Maryland"), ("MA", "Massachusetts"), ("MI", "Michigan"), ("MN", "Minnesota"),
+    ("MS", "Mississippi"), ("MO", "Missouri"), ("MT", "Montana"), ("NE", "Nebraska"), ("NV", "Nevada"),
+    ("NH", "New Hampshire"), ("NJ", "New Jersey"), ("NM", "New Mexico"), ("NY", "New York"),
+    ("NC", "North Carolina"), ("ND", "North Dakota"), ("OH", "Ohio"), ("OK", "Oklahoma"), ("OR", "Oregon"),
+    ("PA", "Pennsylvania"), ("RI", "Rhode Island"), ("SC", "South Carolina"), ("SD", "South Dakota"),
+    ("TN", "Tennessee"), ("TX", "Texas"), ("UT", "Utah"), ("VT", "Vermont"), ("VA", "Virginia"),
+    ("WA", "Washington"), ("WV", "West Virginia"), ("WI", "Wisconsin"), ("WY", "Wyoming"),
+];
+
+/// "40.71, -74.01" (or with a space instead of the comma) as coordinates.
+pub fn parse_coords(q: &str) -> Option<(f64, f64)> {
+    let parts: Vec<&str> = q.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let (lat, lon) = (parts[0].parse::<f64>().ok()?, parts[1].parse::<f64>().ok()?);
+    (lat.abs() <= 90.0 && lon.abs() <= 180.0).then_some((lat, lon))
+}
+
+/// --geocode "Boston, MA" | 19103 | "40.7,-74.0"
+fn geocode(q: &str) -> Result<(), String> {
+    let q = q.trim();
+    if q.is_empty() {
+        return Err("Type a city, a ZIP code or lat,lon".into());
+    }
+    if let Some((lat, lon)) = parse_coords(q) {
+        say(&["status", "Looking up the place"]);
+        let name = place_name(lat, lon).unwrap_or_else(|| format!("{lat:.3}, {lon:.3}"));
+        say(&["loc", &format!("{lat:.4}"), &format!("{lon:.4}"), &name]);
+        return Ok(());
+    }
+    // "Springfield, IL" or "Paris, France": search the name, then prefer a
+    // result whose state, region or country matches the rest.
+    let (name, hint) = match q.split_once(',') {
+        Some((a, b)) => (a.trim(), b.trim().to_string()),
+        None => (q, String::new()),
+    };
+    let hint = STATES
+        .iter()
+        .find(|(ab, _)| ab.eq_ignore_ascii_case(&hint))
+        .map(|(_, full)| full.to_string())
+        .unwrap_or(hint);
+    let zip = name.len() == 5 && name.bytes().all(|b| b.is_ascii_digit());
+    let mut url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language=en&format=json",
+        enc(name)
+    );
+    if zip {
+        url.push_str("&countryCode=US");
+    }
+    say(&["status", "Looking up the place"]);
+    let v = fetch_json(&url)?;
+    let results = v["results"].as_array().cloned().unwrap_or_default();
+    let low = hint.to_lowercase();
+    let pick = results
+        .iter()
+        .find(|r| {
+            !low.is_empty()
+                && ["admin1", "admin2", "country", "country_code"]
+                    .iter()
+                    .any(|k| r[*k].as_str().map(|s| s.to_lowercase() == low).unwrap_or(false))
+        })
+        .or_else(|| results.first())
+        .ok_or_else(|| format!("Couldn't find \"{q}\""))?;
+    let (Some(lat), Some(lon)) = (pick["latitude"].as_f64(), pick["longitude"].as_f64()) else {
+        return Err(format!("Couldn't find \"{q}\""));
+    };
+    let place = pick["name"].as_str().unwrap_or(name);
+    let area = if pick["country_code"].as_str() == Some("US") {
+        pick["admin1"].as_str()
+    } else {
+        pick["country"].as_str()
+    };
+    let label = match area {
+        Some(a) if !a.is_empty() && a != place => format!("{place}, {a}"),
+        _ => place.to_string(),
+    };
+    say(&["loc", &format!("{lat:.4}"), &format!("{lon:.4}"), &label]);
+    Ok(())
+}
+
+/// The town at a point, from OpenStreetMap's Nominatim (one request, as its
+/// policy allows). None when offline or nothing is there.
+fn place_name(lat: f64, lon: f64) -> Option<String> {
+    let url = format!(
+        "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat:.4}&lon={lon:.4}&zoom=10&accept-language=en"
+    );
+    let v = fetch_json(&url).ok()?;
+    let a = &v["address"];
+    let town = ["city", "town", "village", "hamlet", "municipality", "county"]
+        .iter()
+        .find_map(|k| a[*k].as_str())?;
+    let area = if a["country_code"].as_str() == Some("us") {
+        a["state"].as_str()
+    } else {
+        a["country"].as_str()
+    };
+    Some(match area {
+        Some(s) => format!("{town}, {s}"),
+        None => town.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------- GPS
+
+/// --locate [DEVICE] [BAUD]: a fix from gpsd if it runs, else NMEA straight
+/// from a serial GPS (USB dongles show up as ttyACM0 or ttyUSB0).
+fn locate(device: &str, baud: &str) -> Result<(), String> {
+    let baud: u32 = baud.parse().unwrap_or(9600);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    say(&["status", "Looking for a GPS receiver"]);
+
+    let mut fix = gpsd(deadline);
+    let mut tried = Vec::new();
+    if fix.is_none() {
+        let devices: Vec<String> = if device.is_empty() {
+            [
+                "/dev/ttyACM0",
+                "/dev/ttyACM1",
+                "/dev/ttyUSB0",
+                "/dev/ttyUSB1",
+                "/dev/serial0",
+            ]
+            .iter()
+            .filter(|d| Path::new(d).exists())
+            .map(|d| d.to_string())
+            .collect()
+        } else {
+            vec![device.to_string()]
+        };
+        for d in devices {
+            tried.push(d.clone());
+            say(&["status", &format!("Waiting for a GPS fix on {d}")]);
+            match serial_fix(&d, baud, deadline) {
+                Ok(Some(f)) => {
+                    fix = Some(f);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if tried.len() == 1 && !device.is_empty() {
+                        return Err(e);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+    let Some((lat, lon)) = fix else {
+        return Err(if tried.is_empty() {
+            "No GPS receiver found. Plug one in, or set a location".into()
+        } else {
+            "No GPS fix yet. Try near a window or outside, or set a location".into()
+        });
+    };
+    say(&["status", "Got a fix; naming the place"]);
+    let name = place_name(lat, lon).unwrap_or_else(|| format!("{lat:.3}, {lon:.3}"));
+    say(&["loc", &format!("{lat:.4}"), &format!("{lon:.4}"), &name]);
+    Ok(())
+}
+
+/// Asks gpsd on localhost:2947 for a 2D or 3D fix.
+fn gpsd(deadline: Instant) -> Option<(f64, f64)> {
+    let addr: SocketAddr = "127.0.0.1:2947".parse().ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    say(&["status", "Waiting for a fix from gpsd"]);
+    s.write_all(b"?WATCH={\"enable\":true,\"json\":true};\n").ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut lines = BufReader::new(s).lines();
+    let stop = deadline.min(Instant::now() + Duration::from_secs(30));
+    while Instant::now() < stop {
+        let Some(Ok(line)) = lines.next() else { continue };
+        let Ok(v) = json::parse(line.as_bytes()) else { continue };
+        if v["class"].as_str() == Some("TPV") && v["mode"].as_u64().unwrap_or(0) >= 2 {
+            if let (Some(lat), Some(lon)) = (v["lat"].as_f64(), v["lon"].as_f64()) {
+                return Some((lat, lon));
+            }
+        }
+    }
+    None
+}
+
+/// Reads NMEA from a serial device until a valid RMC or GGA fix, or the
+/// deadline. A thread reads, since a silent port would block forever; the
+/// helper exits when done, which ends it.
+fn serial_fix(dev: &str, baud: u32, deadline: Instant) -> Result<Option<(f64, f64)>, String> {
+    // Raw mode at the receiver's speed; USB CDC devices ignore the speed.
+    let _ = Command::new("stty")
+        .args(["-F", dev, &baud.to_string(), "raw", "-echo"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let f = std::fs::File::open(dev).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("No permission to read {dev}. Run: sudo usermod -aG dialout $USER, then reboot")
+        } else {
+            format!("Can't open {dev}: {e}")
+        }
+    })?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(f).split(b'\n').map_while(Result::ok) {
+            if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut heard = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        // A port that says nothing for 6 s has no GPS on it.
+        let wait = if heard { left } else { left.min(Duration::from_secs(6)) };
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                let line = line.trim();
+                if line.starts_with('$') {
+                    if !heard {
+                        heard = true;
+                        say(&["status", &format!("GPS found on {dev}; waiting for satellites")]);
+                    }
+                    if let Some(fix) = nmea_fix(line) {
+                        return Ok(Some(fix));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(None)
+}
+
+/// A position from one NMEA sentence: RMC with status A, or GGA with a fix.
+/// The checksum must match when there is one.
+pub fn nmea_fix(line: &str) -> Option<(f64, f64)> {
+    let body = line.strip_prefix('$')?;
+    let (data, sum) = match body.split_once('*') {
+        Some((d, s)) => (d, Some(s.trim())),
+        None => (body, None),
+    };
+    if let Some(sum) = sum {
+        let want = u8::from_str_radix(sum.get(..2)?, 16).ok()?;
+        if data.bytes().fold(0u8, |a, b| a ^ b) != want {
+            return None;
+        }
+    }
+    let f: Vec<&str> = data.split(',').collect();
+    let kind = f.first()?.get(2..)?;
+    let (lat, ns, lon, ew) = match kind {
+        "RMC" if f.get(2) == Some(&"A") => (f.get(3)?, f.get(4)?, f.get(5)?, f.get(6)?),
+        "GGA" if f.get(6).and_then(|q| q.parse::<u8>().ok()).unwrap_or(0) > 0 => {
+            (f.get(2)?, f.get(3)?, f.get(4)?, f.get(5)?)
+        }
+        _ => return None,
+    };
+    let deg = |v: &str, digits: usize| -> Option<f64> {
+        let d: f64 = v.get(..digits)?.parse().ok()?;
+        let m: f64 = v.get(digits..)?.parse().ok()?;
+        Some(d + m / 60.0)
+    };
+    let mut la = deg(lat, 2)?;
+    let mut lo = deg(lon, 3)?;
+    if *ns == "S" {
+        la = -la;
+    }
+    if *ew == "W" {
+        lo = -lo;
+    }
+    Some((la, lo))
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nmea() {
+        let rmc = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A";
+        let (la, lo) = nmea_fix(rmc).unwrap();
+        assert!((la - 48.1173).abs() < 1e-4 && (lo - 11.516_666).abs() < 1e-4);
+        assert!(nmea_fix("$GPRMC,123519,V,,,,,,,230394,,*00").is_none());
+    }
+
+    #[test]
+    fn tiles_cover_the_frame() {
+        for &(lat, lon) in &[(39.95, -75.16), (0.0, 179.99), (-33.9, 151.2)] {
+            for z in 6..=12 {
+                let v = view(lat, lon, z);
+                assert!(v.off_x + FRAME_W <= v.cols * TILE && v.off_y + FRAME_H <= v.rows * TILE);
+                assert_eq!(v.tiles().len() as i64, v.cols * v.rows);
+                assert!(v.cols * v.rows >= 2, "xstack needs two inputs");
+                assert_eq!((v.px0, v.py0), origin(lat, lon, z));
+            }
+        }
+    }
+
+    #[test]
+    fn feed() {
+        let reply = br#"{"ac":[
+          {"hex":"a1b2c3","flight":"AAL123  ","r":"N123AA","t":"B738","desc":"BOEING 737-800",
+           "alt_baro":12300,"gs":340.2,"category":"A3","track":45.1,"baro_rate":-640,"squawk":"4521",
+           "lat":40.05,"lon":-75.10,"dbFlags":0},
+          {"hex":"ae0001","flight":"RCH45","t":"C17","alt_baro":"ground","gs":3,
+           "lat":39.96,"lon":-75.16,"dbFlags":1},
+          {"hex":"~2b0001","flight":"N1","alt_baro":3000}
+        ],"now":1}"#;
+        let v = json::parse(reply).unwrap();
+        let ac = parse_feed(&v, 39.95, -75.16);
+        assert_eq!(ac.len(), 2, "the one with no position is dropped");
+        assert_eq!(ac[0].call, "RCH45");
+        assert_eq!(ac[0].alt, None);
+        assert!(ac[0].military);
+        assert_eq!(ac[1].hex, "A1B2C3");
+        assert_eq!(ac[1].call, "AAL123");
+        assert_eq!(ac[1].alt, Some(12300));
+        assert_eq!(ac[1].vrate, -640);
+        assert_eq!(ac[1].category, "A3");
+        assert!((ac[1].dist - 6.6).abs() < 0.3, "{}", ac[1].dist);
+    }
+}
