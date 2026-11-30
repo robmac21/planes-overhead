@@ -378,7 +378,14 @@ impl App {
         self.map_new = None;
         self.map_err = None;
         self.map_job_z = z;
-        self.map_job = Some(cx.spawn(&[exe.as_str(), "--map", la.as_str(), lo.as_str(), zs.as_str(), cache.as_str()]));
+        self.map_job = Some(cx.spawn(&[
+            exe.as_str(),
+            "--map",
+            la.as_str(),
+            lo.as_str(),
+            zs.as_str(),
+            cache.as_str(),
+        ]));
     }
 
     /// Polls only while the app is in front and knows where home is, and
@@ -494,7 +501,10 @@ impl App {
         let z = self.zoom();
         let (x0, y0) = geo::origin(hlat, hlon, z);
         let (wx, wy) = geo::world_px(lat, lon, z);
-        Some(((a.x as f64 + wx - x0 as f64) as f32, (a.y as f64 + wy - y0 as f64) as f32))
+        Some((
+            (a.x as f64 + wx - x0 as f64) as f32,
+            (a.y as f64 + wy - y0 as f64) as f32,
+        ))
     }
 
     /// A plane's colour on the radar: yellow for airlines, red for military
@@ -543,7 +553,9 @@ impl App {
         }
 
         // Range rings round home.
-        let (hx, hy) = self.project(a, hlat, hlon).unwrap_or((a.x as f32 + 160.0, a.y as f32 + 85.0));
+        let (hx, hy) = self
+            .project(a, hlat, hlon)
+            .unwrap_or((a.x as f32 + 160.0, a.y as f32 + 85.0));
         let r = self.cfg.range as f32 * geo::px_per_nm(hlat, z) as f32;
         draw::ring(c, hx, hy, r, t.c.accent, 110);
         draw::ring(c, hx, hy, r / 2.0, t.c.accent, 70);
@@ -566,11 +578,22 @@ impl App {
 
         // Planes, farthest first so the near ones sit on top; the selected
         // one last of all.
-        let order: Vec<usize> = (0..self.planes.len()).rev().filter(|i| Some(*i) != sel).chain(sel).collect();
+        let order: Vec<usize> = (0..self.planes.len())
+            .rev()
+            .filter(|i| Some(*i) != sel)
+            .chain(sel)
+            .collect();
+        // Where each plane on screen landed, for its label.
+        let mut pos: Vec<(usize, i32, i32)> = Vec::new();
         for i in order {
             let p = &self.planes[i];
-            let Some((x, y)) = self.project(a, p.lat, p.lon) else { continue };
-            if x < (a.x - 10) as f32 || x > (a.x + a.w + 10) as f32 || y < (a.y - 10) as f32 || y > (a.y + a.h + 10) as f32
+            let Some((x, y)) = self.project(a, p.lat, p.lon) else {
+                continue;
+            };
+            if x < (a.x - 10) as f32
+                || x > (a.x + a.w + 10) as f32
+                || y < (a.y - 10) as f32
+                || y > (a.y + a.h + 10) as f32
             {
                 continue;
             }
@@ -589,11 +612,48 @@ impl App {
                 draw::circle_line(c, x, y, 12.0, MILITARY);
                 draw::circle_line(c, x, y, 13.0, MILITARY);
             }
-            // Callsigns beside the nearest few, so the map doesn't fill up.
-            if self.cfg.labels && (is_sel || i < 8 || p.emergency().is_some()) {
+            pos.push((i, x as i32, y as i32));
+        }
+
+        // Callsigns: the selected plane's, then emergencies, then the
+        // nearest. Each goes in the first spot beside its plane that's
+        // clear of the labels already placed; with none clear it's left out.
+        if self.cfg.labels {
+            let mut want: Vec<&(usize, i32, i32)> = pos.iter().collect();
+            want.sort_by_key(|(i, _, _)| {
+                let p = &self.planes[*i];
+                (Some(*i) != sel, p.emergency().is_none(), *i)
+            });
+            let top = a.y + t.f.small.line * 2 + 4;
+            let bottom = a.y + a.h - t.m.hint_h - t.f.small.line - 4;
+            let mut placed: Vec<Rect> = Vec::new();
+            for &&(i, x, y) in want.iter().take(12) {
+                let p = &self.planes[i];
+                let is_sel = Some(i) == sel;
                 let f = if is_sel { t.f.small_bold } else { t.f.small };
-                let tc = if is_sel { t.c.accent } else { col };
-                f.draw(c, x as i32 + 8, y as i32 + 4, p.name(), tc);
+                let w = f.measure(p.name()) + 2;
+                let h = f.line;
+                let spots = [
+                    (x + 8, y - 2),
+                    (x + 8, y - h + 2),
+                    (x - 8 - w, y - 2),
+                    (x - 8 - w, y - h + 2),
+                    (x - w / 2, y + 8),
+                ];
+                let free = spots.iter().map(|&(lx, ly)| Rect::new(lx, ly, w, h)).find(|r| {
+                    r.y >= top
+                        && r.y + r.h <= bottom
+                        && r.x >= a.x
+                        && r.x + r.w <= a.x + a.w
+                        && !placed.iter().any(|q| overlaps(*q, *r))
+                });
+                let Some(r) = free else { continue };
+                let tc = if is_sel { t.c.accent } else { self.map_colour(p) };
+                let base = r.y + f.ascent;
+                // A dark shadow so the words read over the map.
+                f.draw(c, r.x + 2, base + 1, p.name(), t.c.bg);
+                f.draw(c, r.x + 1, base, p.name(), tc);
+                placed.push(r);
             }
         }
 
@@ -677,7 +737,10 @@ impl App {
         if let Some(s) = &self.loc_status {
             ui.message("globe", &format!("{s}…"));
         } else {
-            let why = self.loc_err.as_deref().unwrap_or("Planes Overhead needs to know where home is");
+            let why = self
+                .loc_err
+                .as_deref()
+                .unwrap_or("Planes Overhead needs to know where home is");
             ui.notice(
                 "globe",
                 Some(Tone::Info),
@@ -696,7 +759,10 @@ impl App {
             match &self.poll_err {
                 Some(e) => ui.notice("plane", Some(Tone::Warning), "No flight data", e, &[("R", "try again")]),
                 None if !self.loaded => ui.message("plane", "Looking for planes…"),
-                None => ui.message("plane", &format!("No planes within {} nm right now", self.cfg.range * 2)),
+                None => ui.message(
+                    "plane",
+                    &format!("No planes within {} nm right now", self.cfg.range * 2),
+                ),
             }
             return;
         }
@@ -722,13 +788,13 @@ impl App {
             let base = y + (row_h - 1 - b.line) / 2 + b.ascent;
             let sbase = base - 1;
             let col = self.plane_colour(&t, p);
-            b.draw_elided(c, a.x + m + 4, base, p.name(), 70, col);
+            b.draw_elided(c, a.x + m + 4, base, p.name(), 86, col);
             // A known route beats the type.
             let mid = match self.route_of(p) {
                 Some(r) => format!("{}-{}", r.from, r.to),
                 None => p.typ.clone(),
             };
-            s.draw_elided(c, a.x + m + 80, sbase, &mid, 62, t.c.soft());
+            s.draw_elided(c, a.x + m + 94, sbase, &mid, alt_r - 44 - (a.x + m + 94), t.c.soft());
             let alt = match p.alt {
                 Some(x) => thousands(x),
                 None => "Ground".into(),
@@ -778,7 +844,11 @@ impl App {
         let (name, kind) = types::describe(&p.typ, &p.model, &p.category, p.military);
         let mut y = top + title.line + 1;
         let base = y + body.ascent;
-        let name = if name.is_empty() { "Unknown aircraft".to_string() } else { name };
+        let name = if name.is_empty() {
+            "Unknown aircraft".to_string()
+        } else {
+            name
+        };
         let nw = body.measure(&name).min(right - a.x - m);
         body.draw_elided(c, a.x + m, base, &name, right - a.x - m, t.c.fg);
         let mut extra: Vec<&str> = Vec::new();
@@ -788,7 +858,7 @@ impl App {
         if !p.typ.is_empty() && p.typ != name {
             extra.push(&p.typ);
         }
-        if !p.reg.is_empty() {
+        if !p.reg.is_empty() && p.reg != p.name() {
             extra.push(&p.reg);
         }
         let x2 = a.x + m + nw + 8;
@@ -822,7 +892,11 @@ impl App {
             .map(|h| format!("{h:.0}° {}", geo::compass(h)))
             .unwrap_or_else(|| "-".into());
         let from_home = format!("{} {}", dist_text(p.dist), geo::compass(p.bearing));
-        let mut squawk = if p.squawk.is_empty() { "-".to_string() } else { p.squawk.clone() };
+        let mut squawk = if p.squawk.is_empty() {
+            "-".to_string()
+        } else {
+            p.squawk.clone()
+        };
         if let Some(e) = p.emergency() {
             squawk = format!("{squawk} {e}");
         }
@@ -847,10 +921,18 @@ impl App {
                 break;
             }
             cell(c, a.x + m, yy, l1, v1, t.c.fg);
-            let tone = if k == 2 && p.emergency().is_some() { t.c.critical } else { t.c.fg };
+            let tone = if k == 2 && p.emergency().is_some() {
+                t.c.critical
+            } else {
+                t.c.fg
+            };
             cell(c, a.x + m + colw + 10, yy, l2, v2, tone);
         }
     }
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 /// "Boston (BOS)", or the code alone when the city isn't known.
@@ -893,8 +975,8 @@ impl Page for App {
 
     fn about(&self) -> &str {
         "Live flights around your house: a radar centred on home, the nearest flights on Tab, \
-         and a flight's details on Enter. Up and Down pick a plane; Left and Right, or - and =, \
-         change the range from 3 to 50 nautical miles. Airlines show yellow, general aviation white \
+         and a flight's details on Enter. Up and Down pick a plane; Right or = zooms in and Left or - \
+         zooms out, over ranges from 3 to 50 nautical miles. Airlines show yellow, general aviation white \
          and military red; a plane in an emergency (squawk 7500, 7600 or 7700) gets a red ring. Home comes from a GPS receiver or a place \
          you set with L. Flights: adsb.lol, or adsb.fi when it's down (ODbL). Routes: adsbdb.com. \
          Map: © OpenStreetMap contributors. Place names: Open-Meteo and OpenStreetMap Nominatim."
@@ -933,13 +1015,28 @@ impl Page for App {
         let any = !self.planes.is_empty();
         c.group("View");
         c.add(match self.view {
-            View::Radar => Command::action(C_VIEW, "Nearest flights").keys("Tab").chip(5, "list", "List"),
+            View::Radar => Command::action(C_VIEW, "Nearest flights")
+                .keys("Tab")
+                .chip(5, "list", "List"),
             _ => Command::action(C_VIEW, "Radar").keys("Tab").chip(5, "plane", "Radar"),
         });
         let ri = RANGES.iter().position(|(r, _)| *r == self.cfg.range).unwrap_or(2);
-        c.add(Command::choice(C_RANGE, "Range", RANGE_NAMES[ri]).keys("- =").chip(6, "radar", "Range"));
-        c.add(Command::action(C_RELOAD, "Reload").keys("r").chip(7, "refresh-cw", "Reload"));
-        c.add(Command::action(C_DETAIL, "Flight details").keys("i").opens().enabled(any));
+        c.add(
+            Command::choice(C_RANGE, "Range", RANGE_NAMES[ri])
+                .keys("- =")
+                .chip(6, "radar", "Range"),
+        );
+        c.add(
+            Command::action(C_RELOAD, "Reload")
+                .keys("r")
+                .chip(7, "refresh-cw", "Reload"),
+        );
+        c.add(
+            Command::action(C_DETAIL, "Flight details")
+                .keys("i")
+                .opens()
+                .enabled(any),
+        );
         c.group("Show");
         c.add(Command::toggle(C_LABELS, "Callsigns on the radar", self.cfg.labels).keys("k"));
         c.add(Command::toggle(C_GROUND, "Planes on the ground", self.cfg.ground).keys("o"));
@@ -953,13 +1050,18 @@ impl Page for App {
     fn command(&mut self, id: u32, step: Step, cx: &mut Cx) {
         match id {
             C_VIEW => {
-                self.view = if self.view == View::Radar { View::List } else { View::Radar };
+                self.view = if self.view == View::Radar {
+                    View::List
+                } else {
+                    View::Radar
+                };
             }
             C_RANGE => {
                 // The chip runs it forward and wraps back to the closest.
                 match step {
-                    Step::Prev => self.set_range(-1, cx),
-                    Step::Next => self.set_range(1, cx),
+                    // - zooms out to a wider range, = (the + key) zooms in.
+                    Step::Prev => self.set_range(1, cx),
+                    Step::Next => self.set_range(-1, cx),
                     _ => {
                         if self.cfg.range == RANGES[RANGES.len() - 1].0 {
                             self.set_range(-(RANGES.len() as i32), cx);
@@ -1020,8 +1122,9 @@ impl Page for App {
         match key {
             Key::Up => self.move_sel(-1, cx),
             Key::Down => self.move_sel(1, cx),
-            Key::Left if self.view == View::Radar => self.set_range(-1, cx),
-            Key::Right if self.view == View::Radar => self.set_range(1, cx),
+            // Right zooms in (a closer range), Left zooms out.
+            Key::Right if self.view == View::Radar => self.set_range(-1, cx),
+            Key::Left if self.view == View::Radar => self.set_range(1, cx),
             Key::Enter if self.cfg.location().is_none() => self.ask_place(cx),
             Key::Enter => self.command(C_DETAIL, Step::Run, cx),
             _ => {}
@@ -1091,7 +1194,10 @@ impl Page for App {
                             self.located(lat, lon, name, cx);
                         }
                         None => {
-                            let e = self.loc_err.clone().unwrap_or_else(|| "Couldn't find the location".into());
+                            let e = self
+                                .loc_err
+                                .clone()
+                                .unwrap_or_else(|| "Couldn't find the location".into());
                             if self.finding == Finding::Place {
                                 cx.toast_tone(Tone::Critical, &e);
                             } else if self.cfg.location().is_some() {
@@ -1227,7 +1333,12 @@ fn read565(path: &str) -> Option<Vec<u16>> {
     if bytes.len() != W * H * 2 {
         return None;
     }
-    Some(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+    Some(
+        bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1247,7 +1358,8 @@ mod tests {
 
     #[test]
     fn parses_a_helper_line() {
-        let line = "ac\tA1B2C3\tAAL123\tN123AA\tB738\tBOEING 737-800\t40.05\t-75.1\t12300\t340\t45\t-640\t4521\t0\t6.6\t20";
+        let line =
+            "ac\tA1B2C3\tAAL123\tN123AA\tB738\tBOEING 737-800\t40.05\t-75.1\t12300\t340\t45\t-640\t4521\t0\t6.6\t20";
         let p: Vec<&str> = line.split('\t').collect();
         let pl = Plane::parse(&p).unwrap();
         assert_eq!(pl.name(), "AAL123");

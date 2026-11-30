@@ -228,11 +228,7 @@ pub fn describe(code: &str, desc: &str, category: &str, military: bool) -> (Stri
     if let Some((name, kind)) = lookup(code) {
         return (name.to_string(), Some(kind));
     }
-    let name = if !desc.is_empty() {
-        tidy(desc)
-    } else {
-        code.to_string()
-    };
+    let name = if !desc.is_empty() { tidy(desc) } else { code.to_string() };
     (name, fallback_kind())
 }
 
@@ -242,11 +238,17 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(describe("E145", "", "A3", false), ("Embraer ERJ-145".into(), Some(Regional)));
+        assert_eq!(
+            describe("E145", "", "A3", false),
+            ("Embraer ERJ-145".into(), Some(Regional))
+        );
         assert_eq!(describe("e145", "", "", false).0, "Embraer ERJ-145");
         assert_eq!(tidy("EMBRAER ERJ-145"), "Embraer ERJ-145");
         assert_eq!(tidy("PIPER PA-28-181 ARCHER"), "Piper PA-28-181 Archer");
-        assert_eq!(describe("ZZZZ", "CESSNA 172 SKYHAWK", "A1", false), ("Cessna 172 Skyhawk".into(), Some(Small)));
+        assert_eq!(
+            describe("ZZZZ", "CESSNA 172 SKYHAWK", "A1", false),
+            ("Cessna 172 Skyhawk".into(), Some(Small))
+        );
         assert_eq!(describe("ZZZZ", "", "A7", false), ("ZZZZ".into(), Some(Helicopter)));
         assert_eq!(describe("ZZZZ", "", "A3", true).1, Some(Military));
         // No code appears twice.

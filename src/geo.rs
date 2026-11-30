@@ -150,11 +150,38 @@ mod tests {
     #[test]
     fn routes() {
         // PHL -> BOS, a plane over New Jersey heading north-east: fine.
-        assert!(route_plausible(40.4, -74.5, Some(50.0), 420.0, 39.87, -75.24, 42.36, -71.0));
+        assert!(route_plausible(
+            40.4,
+            -74.5,
+            Some(50.0),
+            420.0,
+            39.87,
+            -75.24,
+            42.36,
+            -71.0
+        ));
         // The same route claimed by a plane over Ohio: stale.
-        assert!(!route_plausible(40.0, -82.0, Some(90.0), 420.0, 39.87, -75.24, 42.36, -71.0));
+        assert!(!route_plausible(
+            40.0,
+            -82.0,
+            Some(90.0),
+            420.0,
+            39.87,
+            -75.24,
+            42.36,
+            -71.0
+        ));
         // Over New Jersey but cruising south-west: the other leg.
-        assert!(!route_plausible(40.9, -73.9, Some(230.0), 420.0, 39.87, -75.24, 42.36, -71.0));
+        assert!(!route_plausible(
+            40.9,
+            -73.9,
+            Some(230.0),
+            420.0,
+            39.87,
+            -75.24,
+            42.36,
+            -71.0
+        ));
         assert!(looks_commercial("AAL1234"));
         assert!(!looks_commercial("N123AB"));
         assert!(!looks_commercial("AAL"));

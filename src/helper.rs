@@ -45,7 +45,6 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-
 /// Prints one protocol line. Tabs and newlines would break it.
 fn say(fields: &[&str]) {
     let parts: Vec<String> = fields.iter().map(|f| f.replace(['\t', '\n', '\r'], " ")).collect();
@@ -273,7 +272,10 @@ pub fn layout(cols: i64, rows: i64) -> String {
 /// adsb.fi asks for no more than one request a second.
 const FEEDS: [(&str, &str); 2] = [
     ("adsb.lol", "https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{nm}"),
-    ("adsb.fi", "https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}"),
+    (
+        "adsb.fi",
+        "https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}",
+    ),
 ];
 
 /// One aircraft from a feed's `ac` list.
@@ -309,12 +311,16 @@ pub fn parse_feed(v: &Value, home_lat: f64, home_lon: f64) -> Vec<Ac> {
         .iter()
         .filter_map(|a| {
             let (lat, lon) = (a["lat"].as_f64()?, a["lon"].as_f64()?);
-            let ground = a["alt_baro"].as_str() == Some("ground");
-            let alt = if ground {
-                None
-            } else {
-                Some(a["alt_baro"].as_f64().or(a["alt_geom"].as_f64())?.round() as i64)
-            };
+            let gs = a["gs"].as_f64().unwrap_or(0.0);
+            let alt = a["alt_baro"]
+                .as_f64()
+                .or(a["alt_geom"].as_f64())
+                .map(|x| x.round() as i64);
+            // Many transponders never say "ground": a plane crawling along
+            // near sea level is parked or taxiing, not flying.
+            let ground =
+                a["alt_baro"].as_str() == Some("ground") || (gs < 40.0 && alt.map(|x| x < 400).unwrap_or(false));
+            let alt = if ground { None } else { Some(alt?) };
             let (dist, bearing) = dist_bearing(home_lat, home_lon, lat, lon);
             Some(Ac {
                 hex: s(&a["hex"]).trim_start_matches('~').to_uppercase(),
@@ -325,7 +331,7 @@ pub fn parse_feed(v: &Value, home_lat: f64, home_lon: f64) -> Vec<Ac> {
                 lat,
                 lon,
                 alt,
-                gs: a["gs"].as_f64().unwrap_or(0.0),
+                gs,
                 track: a["track"].as_f64().or(a["true_heading"].as_f64()),
                 vrate: a["baro_rate"]
                     .as_f64()
@@ -408,7 +414,16 @@ fn route(cs: &str) -> Result<(), String> {
         return Ok(());
     }
     let out = Command::new("curl")
-        .args(["-sS", "--compressed", "--max-time", "15", "-A", UA, "-w", "\n%{http_code}"])
+        .args([
+            "-sS",
+            "--compressed",
+            "--max-time",
+            "15",
+            "-A",
+            UA,
+            "-w",
+            "\n%{http_code}",
+        ])
         .arg(format!("https://api.adsbdb.com/v0/callsign/{cs}"))
         .stdin(Stdio::null())
         .output()
@@ -555,7 +570,6 @@ fn compose(v: &View, base: &[PathBuf], out: &Path) -> Result<(), String> {
         Err("ffmpeg couldn't draw the map".into())
     }
 }
-
 
 // ---------------------------------------------------------------- places
 
@@ -840,8 +854,6 @@ pub fn nmea_fix(line: &str) -> Option<(f64, f64)> {
     Some((la, lo))
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,11 +887,17 @@ mod tests {
            "lat":40.05,"lon":-75.10,"dbFlags":0},
           {"hex":"ae0001","flight":"RCH45","t":"C17","alt_baro":"ground","gs":3,
            "lat":39.96,"lon":-75.16,"dbFlags":1},
-          {"hex":"~2b0001","flight":"N1","alt_baro":3000}
+          {"hex":"~2b0001","flight":"N1","alt_baro":3000},
+          {"hex":"a00001","flight":"N20332","alt_baro":0,"gs":0,"lat":40.5,"lon":-75.0},
+          {"hex":"a00002","flight":"N5","alt_baro":300,"gs":90,"lat":40.6,"lon":-75.0}
         ],"now":1}"#;
         let v = json::parse(reply).unwrap();
         let ac = parse_feed(&v, 39.95, -75.16);
-        assert_eq!(ac.len(), 2, "the one with no position is dropped");
+        assert_eq!(ac.len(), 4, "the one with no position is dropped");
+        let parked = ac.iter().find(|a| a.call == "N20332").unwrap();
+        assert_eq!(parked.alt, None, "0 ft at 0 kt is on the ground");
+        let low = ac.iter().find(|a| a.call == "N5").unwrap();
+        assert_eq!(low.alt, Some(300), "low and fast is flying");
         assert_eq!(ac[0].call, "RCH45");
         assert_eq!(ac[0].alt, None);
         assert!(ac[0].military);

@@ -51,7 +51,8 @@ CARDPUTER_USER=yourname sh install.sh 192.168.1.77
 | ↑ / ↓ (Fn+F / Fn+X) | Pick the next or previous plane (nearest first) |
 | Enter or I | Flight details |
 | Tab or 5 | Radar ↔ nearest flights |
-| ← / → or - / = | Range: 3, 5, 10, 25, 50 nm |
+| → or = | Zoom in (closer range: 50, 25, 10, 5, 3 nm) |
+| ← or - | Zoom out (wider range) |
 | 6 | Next range |
 | R or 7 | Reload now |
 | K | Callsigns on the radar on / off |
