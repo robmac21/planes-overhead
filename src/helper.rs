@@ -588,13 +588,134 @@ const STATES: [(&str, &str); 51] = [
     ("WA", "Washington"), ("WV", "West Virginia"), ("WI", "Wisconsin"), ("WY", "Wyoming"),
 ];
 
-/// "40.71, -74.01" (or with a space instead of the comma) as coordinates.
+/// Coordinates in the forms people paste:
+///   40.71, -74.01            40.71 -74.01
+///   40.7128° N, 74.0060° W   (Apple Maps)
+///   40°42'46"N 74°0'22"W     (degrees, minutes, seconds)
+/// None for anything else, such as a place name.
 pub fn parse_coords(q: &str) -> Option<(f64, f64)> {
-    let parts: Vec<&str> = q.split([',', ' ']).filter(|s| !s.is_empty()).collect();
-    if parts.len() != 2 {
+    // Each group is one coordinate: its numbers (degrees, minutes, seconds),
+    // whether it was negative, and its N/S/E/W letter if it had one.
+    struct Group {
+        nums: Vec<f64>,
+        neg: bool,
+        hem: Option<char>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut cur = Group {
+        nums: Vec::new(),
+        neg: false,
+        hem: None,
+    };
+    let close = |groups: &mut Vec<Group>, cur: &mut Group| {
+        if !cur.nums.is_empty() {
+            groups.push(std::mem::replace(
+                cur,
+                Group {
+                    nums: Vec::new(),
+                    neg: false,
+                    hem: None,
+                },
+            ));
+        }
+    };
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_digit()
+            || ch == '.'
+            || ((ch == '-' || ch == '+' || ch == '\u{2212}')
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit() || *c == '.'))
+        {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            let text: String = chars[start..i].iter().collect::<String>().replace('\u{2212}', "-");
+            let n: f64 = text.parse().ok()?;
+            // A sign starts a new coordinate: "40.7 -74.0".
+            if (text.starts_with('-') || text.starts_with('+')) && !cur.nums.is_empty() {
+                close(&mut groups, &mut cur);
+            }
+            if n < 0.0 || text.starts_with('-') {
+                cur.neg = true;
+            }
+            cur.nums.push(n.abs());
+            if cur.nums.len() > 3 {
+                return None;
+            }
+            continue;
+        }
+        if ch.is_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect::<String>().to_uppercase();
+            let hem = match word.as_str() {
+                "N" | "NORTH" => 'N',
+                "S" | "SOUTH" => 'S',
+                "E" | "EAST" => 'E',
+                "W" | "WEST" => 'W',
+                _ => return None, // words: a place name, not coordinates
+            };
+            if cur.nums.is_empty() {
+                // "N 40.7, W 74.0": the letter comes first.
+                cur.hem = Some(hem);
+            } else {
+                cur.hem = Some(hem);
+                close(&mut groups, &mut cur);
+            }
+            continue;
+        }
+        match ch {
+            ',' | ';' => close(&mut groups, &mut cur),
+            // Spaces split two plain decimals ("40.7 74.0"), but not the
+            // parts of one degrees-minutes-seconds value.
+            ' ' | '\t' => {
+                let next_is_num = chars[i + 1..]
+                    .iter()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_ascii_digit());
+                let last_is_deg = i > 0
+                    && chars[..i]
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_whitespace())
+                        .is_some_and(|c| matches!(c, '°' | '\'' | '′' | '"' | '″'));
+                if next_is_num && !last_is_deg && cur.nums.len() == 1 && cur.hem.is_none() && groups.is_empty() {
+                    close(&mut groups, &mut cur);
+                }
+            }
+            '°' | '\'' | '′' | '"' | '″' | 'º' => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    close(&mut groups, &mut cur);
+    if groups.len() != 2 {
         return None;
     }
-    let (lat, lon) = (parts[0].parse::<f64>().ok()?, parts[1].parse::<f64>().ok()?);
+    let value = |g: &Group| -> Option<f64> {
+        let d = g.nums[0];
+        let m = g.nums.get(1).copied().unwrap_or(0.0);
+        let s = g.nums.get(2).copied().unwrap_or(0.0);
+        if m >= 60.0 || s >= 60.0 {
+            return None;
+        }
+        let v = d + m / 60.0 + s / 3600.0;
+        Some(if g.neg || matches!(g.hem, Some('S') | Some('W')) {
+            -v
+        } else {
+            v
+        })
+    };
+    let (a, b) = (value(&groups[0])?, value(&groups[1])?);
+    // Longitude first when the letters say so: "74.0 W, 40.7 N".
+    let lon_first = matches!(groups[0].hem, Some('E') | Some('W')) || matches!(groups[1].hem, Some('N') | Some('S'));
+    let (lat, lon) = if lon_first { (b, a) } else { (a, b) };
     (lat.abs() <= 90.0 && lon.abs() <= 180.0).then_some((lat, lon))
 }
 
@@ -685,8 +806,7 @@ fn place_name(lat: f64, lon: f64) -> Option<String> {
 // ---------------------------------------------------------------- GPS
 
 /// --locate [DEVICE] [BAUD]: a fix from gpsd if it runs, else NMEA straight
-/// from a serial GPS: a USB dongle (ttyACM0 or ttyUSB0), or an M5Stack Cap
-/// such as the Cap LoRa-1262 on the top header (ttyS0, 115200).
+/// from a serial GPS (USB dongles show up as ttyACM0 or ttyUSB0).
 fn locate(device: &str, baud: &str) -> Result<(), String> {
     // The speed set in planes.conf first, then the usual ones: 115200 for
     // M5Stack's Cap LoRa-1262 GNSS, 9600 for most others.
@@ -696,12 +816,15 @@ fn locate(device: &str, baud: &str) -> Result<(), String> {
             bauds.push(b);
         }
     }
-    // A Cap's GPS powers up cold each time: the first fix takes 25 s or more.
+    // Long enough for a cold start (about 25 s with a view of the sky).
     let deadline = Instant::now() + Duration::from_secs(90);
     say(&["status", "Looking for a GPS receiver"]);
 
     let mut fix = gpsd(deadline);
     let mut tried = Vec::new();
+    // A Cap on the top header (the Cap LoRa-1262's GPS) has no power until
+    // the 5V there is switched on. Switched back off when done, if it was off.
+    let _cap = if fix.is_none() { CapPower::on() } else { None };
     if fix.is_none() {
         let devices: Vec<String> = if device.is_empty() {
             [
@@ -732,18 +855,8 @@ fn locate(device: &str, baud: &str) -> Result<(), String> {
         };
         for d in devices {
             tried.push(d.clone());
-            // The top header's 5 V is off until something turns it on.
-            let powered = is_header_uart(&d) && cap_power(true);
-            if powered {
-                say(&["status", "Powering the Cap's GPS"]);
-                std::thread::sleep(Duration::from_millis(1500));
-            }
             say(&["status", &format!("Waiting for a GPS fix on {d}")]);
-            let got = serial_fix(&d, &bauds, deadline);
-            if powered {
-                cap_power(false);
-            }
-            match got {
+            match serial_fix(&d, &bauds, deadline) {
                 Ok(Some(f)) => {
                     fix = Some(f);
                     break;
@@ -771,26 +884,6 @@ fn locate(device: &str, baud: &str) -> Result<(), String> {
     let name = place_name(lat, lon).unwrap_or_else(|| format!("{lat:.3}, {lon:.3}"));
     say(&["loc", &format!("{lat:.4}"), &format!("{lon:.4}"), &name]);
     Ok(())
-}
-
-/// The UART on the top header, where Caps sit: GPIO14/15, ttyS0 on Gh0st OS
-/// (which makes no /dev/serial0 link).
-fn is_header_uart(dev: &str) -> bool {
-    let real = std::fs::canonicalize(dev).unwrap_or_else(|_| PathBuf::from(dev));
-    let name = real.to_string_lossy();
-    dev.ends_with("serial0") || name.ends_with("ttyS0") || name.ends_with("ttyAMA0")
-}
-
-/// Turns the top header's 5 V on or off (M5Stack's `ext_5v_out` switch,
-/// writable by the gpio group). Returns true when `on` turned it on, so it
-/// can go back off once the fix is in.
-fn cap_power(on: bool) -> bool {
-    let p = Path::new("/sys/class/leds/ext_5v_out/brightness");
-    let was_on = std::fs::read_to_string(p).map(|s| s.trim() != "0").unwrap_or(true);
-    if on && was_on {
-        return false;
-    }
-    std::fs::write(p, if on { "1" } else { "0" }).is_ok() && on
 }
 
 /// Asks gpsd on localhost:2947 for a 2D or 3D fix.
@@ -901,6 +994,41 @@ fn serial_fix(dev: &str, bauds: &[u32], deadline: Instant) -> Result<Option<(f64
     Ok(None)
 }
 
+/// The CardputerZero's switch for the 5V on its top (EXT) header, which
+/// Gh0st's device tree exposes as an LED. Writable by the gpio group.
+const EXT_5V: &str = "/sys/class/leds/ext_5v_out/brightness";
+
+/// The top header's 5V, switched on for as long as this lives.
+struct CapPower;
+
+impl CapPower {
+    /// Switches the 5V on if it's off. Some only when this switched it on,
+    /// so dropping it switches it back off.
+    fn on() -> Option<CapPower> {
+        let now = std::fs::read_to_string(EXT_5V).ok()?;
+        if now.trim().parse::<u32>().unwrap_or(0) > 0 {
+            return None; // already on: leave it as it is
+        }
+        if std::fs::write(EXT_5V, "1").is_err() {
+            say(&[
+                "status",
+                "Can't power the Cap: run sudo usermod -aG gpio $USER, then reboot",
+            ]);
+            return None;
+        }
+        say(&["status", "Powering the Cap's GPS"]);
+        // The receiver starts talking about a second after power-up.
+        std::thread::sleep(Duration::from_millis(1500));
+        Some(CapPower)
+    }
+}
+
+impl Drop for CapPower {
+    fn drop(&mut self) {
+        let _ = std::fs::write(EXT_5V, "0");
+    }
+}
+
 /// The usual speeds of NMEA receivers, most likely first.
 const BAUDS: [u32; 6] = [115200, 9600, 38400, 57600, 4800, 19200];
 
@@ -987,6 +1115,25 @@ mod tests {
         assert!((la - 48.1173).abs() < 1e-4 && (lo - 11.516_666).abs() < 1e-4);
         assert!(nmea_fix("$GPRMC,123519,V,,,,,,,230394,,*00").is_none());
         assert!(nmea_valid(rmc));
+        let near = |q: &str, la: f64, lo: f64| {
+            let (a, b) = parse_coords(q).unwrap_or_else(|| panic!("{q}"));
+            assert!((a - la).abs() < 1e-3 && (b - lo).abs() < 1e-3, "{q}: {a} {b}");
+        };
+        near("40.71, -74.01", 40.71, -74.01);
+        near("40.71 -74.01", 40.71, -74.01);
+        near("40.71,-74.01", 40.71, -74.01);
+        near("26.6900° N, 80.2324° W", 26.69, -80.2324);
+        near("26.6900°N 80.2324°W", 26.69, -80.2324);
+        near("33.8688° S, 151.2093° E", -33.8688, 151.2093);
+        near("40°42'46\"N 74°0'22\"W", 40.712_78, -74.006_11);
+        near("40° 42′ 46″ N, 74° 0′ 22″ W", 40.712_78, -74.006_11);
+        near("80.2324 W, 26.69 N", 26.69, -80.2324);
+        near("N 26.69, W 80.2324", 26.69, -80.2324);
+        near("26.69 80.23", 26.69, 80.23);
+        assert_eq!(parse_coords("Boston, MA"), None);
+        assert_eq!(parse_coords("19103"), None);
+        assert_eq!(parse_coords("New York 10001"), None);
+        assert_eq!(parse_coords("95.0, 10.0"), None);
         assert!(
             nmea_valid("$GNGGA,000000.000,,,,,0,00,25.5,,,,,,*7C")
                 == ("GNGGA,000000.000,,,,,0,00,25.5,,,,,,".bytes().fold(0u8, |a, b| a ^ b) == 0x7C)

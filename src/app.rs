@@ -11,6 +11,7 @@ use gh0st_app::gfx::{Canvas, Color, Rect, Theme};
 use gh0st_app::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 const W: usize = FRAME_W as usize;
 const H: usize = FRAME_H as usize;
@@ -184,6 +185,8 @@ pub struct App {
     loc_status: Option<String>,
     loc_err: Option<String>,
     found: Option<(f64, f64, String)>,
+    /// G was pressed: say how the GPS search ended.
+    gps_asked: bool,
 
     // The flights.
     poll_job: Option<Job>,
@@ -192,6 +195,8 @@ pub struct App {
     planes: Vec<Plane>,
     loaded: bool,
     poll_err: Option<String>,
+    /// The running poll's own error, kept until it ends.
+    poll_new_err: Option<String>,
     fails: u32,
     feed: String,
     count_word: String,
@@ -219,6 +224,15 @@ pub struct App {
     /// A map that failed to download: not tried again until Reload.
     map_failed: Option<(u8, i64, i64)>,
     map_err: Option<String>,
+
+    // When each job started, and when the app last came back to the front.
+    // Gh0st pauses an app (and its jobs) behind others; a download paused
+    // mid-way fails on its timeout as soon as it wakes, which says nothing
+    // about the network, so that failure is just tried again.
+    poll_started: Instant,
+    map_started: Instant,
+    loc_started: Instant,
+    resumed: Option<Instant>,
 }
 
 impl App {
@@ -234,12 +248,14 @@ impl App {
             loc_status: None,
             loc_err: None,
             found: None,
+            gps_asked: false,
             poll_job: None,
             incoming: Vec::new(),
             got_src: None,
             planes: Vec::new(),
             loaded: false,
             poll_err: None,
+            poll_new_err: None,
             fails: 0,
             feed: "adsb.lol".into(),
             count_word: String::new(),
@@ -259,6 +275,10 @@ impl App {
             map_job_key: (0, 0, 0),
             map_failed: None,
             map_err: None,
+            poll_started: Instant::now(),
+            map_started: Instant::now(),
+            loc_started: Instant::now(),
+            resumed: None,
         }
     }
 
@@ -268,6 +288,12 @@ impl App {
 
     fn zoom(&self) -> u8 {
         geo::zoom_for(self.cfg.range)
+    }
+
+    /// True when a job that started at `t` was paused part-way: the app went
+    /// behind and came back while it ran.
+    fn paused_during(&self, t: Instant) -> bool {
+        self.resumed.is_some_and(|r| r > t)
     }
 
     /// The selected plane's index in `planes`, if there are any.
@@ -312,6 +338,7 @@ impl App {
         self.found = None;
         self.loc_err = None;
         self.loc_status = Some("Looking for a GPS receiver".into());
+        self.loc_started = Instant::now();
         self.loc_job = Some(cx.spawn(&[exe.as_str(), "--locate", self.cfg.gps_device.as_str(), baud.as_str()]));
         cx.redraw();
     }
@@ -336,6 +363,8 @@ impl App {
         let range = self.cfg.range.to_string();
         self.incoming.clear();
         self.got_src = None;
+        self.poll_new_err = None;
+        self.poll_started = Instant::now();
         self.poll_job = Some(cx.spawn(&[
             exe.as_str(),
             "--planes",
@@ -382,6 +411,7 @@ impl App {
         self.map_new = None;
         self.map_err = None;
         self.map_job_key = (z, x0, y0);
+        self.map_started = Instant::now();
         self.map_job = Some(cx.spawn(&[
             exe.as_str(),
             "--map",
@@ -716,7 +746,11 @@ impl App {
 
         // Status and credits just above the chips.
         let foot = a.y + a.h - t.m.hint_h - 4;
-        let note = if let Some(e) = &self.poll_err {
+        let note = if let (Some(_), Some(st)) = (&self.loc_job, &self.loc_status) {
+            // Looking for home (G or Set home): the radar has no top bar to
+            // say so, so it goes here.
+            format!("{st}…")
+        } else if let Some(e) = &self.poll_err {
             e.clone()
         } else if !self.loaded {
             "Looking for planes…".to_string()
@@ -1122,6 +1156,8 @@ impl Page for App {
                 self.schedule(cx);
             }
             C_GPS => {
+                self.gps_asked = true;
+                cx.toast_tone(Tone::Info, "Finding your location with GPS…");
                 self.cfg.source = Source::Gps;
                 self.cfg.save(&self.dir);
                 self.locate(cx);
@@ -1204,15 +1240,19 @@ impl Page for App {
                         Some((lat, lon, name)) => {
                             if self.finding == Finding::Place {
                                 cx.toast_tone(Tone::Ok, &name);
+                            } else if std::mem::take(&mut self.gps_asked) {
+                                cx.toast_tone(Tone::Ok, &format!("GPS: {name}"));
                             }
                             self.located(lat, lon, name, cx);
                         }
+                        // The GPS search was paused part-way: start it again.
+                        None if self.finding == Finding::Gps && self.paused_during(self.loc_started) => self.locate(cx),
                         None => {
                             let e = self
                                 .loc_err
                                 .clone()
                                 .unwrap_or_else(|| "Couldn't find the location".into());
-                            if self.finding == Finding::Place {
+                            if self.finding == Finding::Place || std::mem::take(&mut self.gps_asked) {
                                 cx.toast_tone(Tone::Critical, &e);
                             } else if self.cfg.location().is_some() {
                                 // Keep the last home; say why it didn't move.
@@ -1233,7 +1273,7 @@ impl Page for App {
                             }
                         }
                         Some("src") => self.got_src = p.get(1).map(|s| s.to_string()),
-                        Some("err") => self.poll_err = p.get(1).map(|s| s.to_string()),
+                        Some("err") => self.poll_new_err = p.get(1).map(|s| s.to_string()),
                         _ => {}
                     }
                 }
@@ -1248,11 +1288,15 @@ impl Page for App {
                             self.take_planes(cx);
                             self.lookup_route(cx);
                         }
+                        // Paused part-way: not the network's fault; go again.
+                        None if self.paused_during(self.poll_started) => self.fetch(cx),
                         None => {
                             self.fails += 1;
-                            if self.poll_err.is_none() {
-                                self.poll_err = Some("No flight data came back".into());
-                            }
+                            self.poll_err = Some(
+                                self.poll_new_err
+                                    .take()
+                                    .unwrap_or_else(|| "No flight data came back".into()),
+                            );
                         }
                     }
                     if self.fails != was {
@@ -1311,7 +1355,7 @@ impl Page for App {
                     if let Some((px, x0, y0)) = self.map_new.take() {
                         self.map_px = Some(px);
                         self.map_key = Some((self.map_job_key.0, x0, y0));
-                    } else {
+                    } else if !self.paused_during(self.map_started) {
                         self.map_failed = Some(self.map_job_key);
                         if let Some(e) = &self.map_err {
                             cx.toast(e);
@@ -1328,6 +1372,7 @@ impl Page for App {
     fn front(&mut self, front: bool, cx: &mut Cx) {
         self.front = front;
         if front {
+            self.resumed = Some(Instant::now());
             self.fetch(cx);
         }
         self.schedule(cx);

@@ -75,8 +75,10 @@ Planes Overhead works with M5Stack's **Cap LoRa-1262** (or Cap LoRa868)
 on the top connector, which talks NMEA on the main serial port
 (`/dev/serial0`) at 115200 baud, as well as USB GPS dongles (`ttyACM0`,
 `ttyUSB0`) and anything `gpsd` already runs. It finds the port and the
-speed by itself. If it says it has no permission to read the port:
-`sudo usermod -aG dialout $USER`, then reboot. A GPS needs sky: by a
+speed by itself, and switches on the Cap's power (the top header's 5V,
+`/sys/class/leds/ext_5v_out`) while it looks, then off again if it was off. If it says it has no permission to read the port:
+`sudo usermod -aG dialout $USER`; to power the Cap: `sudo usermod -aG gpio
+$USER`; then reboot. A GPS needs sky: by a
 window or outside.
 
 ## Settings
