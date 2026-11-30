@@ -117,7 +117,7 @@ planes-overhead --geocode "Boston, MA"
 ## Publishing to the CardputerZero AppStore
 
 Same as WX Radar: `python3 packaging/set_author.py <github-username> "<Your Name>"`,
-put two 320×170 screenshots in `screenshots/` as `radar.png` and
-`list.png` (screenshot key on the device; they land in
+put 320×170 screenshots in `screenshots/` as `radar.png`,
+`list.png` and `details.png` (screenshot key on the device; they land in
 `~/Pictures/Screenshots`), push this folder to
 `github.com/<you>/planes-overhead`, then `sh publish.sh`.

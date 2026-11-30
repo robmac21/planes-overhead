@@ -12,7 +12,8 @@
     ],
     "screenshots": [
       "screenshots/radar.png",
-      "screenshots/list.png"
+      "screenshots/list.png",
+      "screenshots/details.png"
     ],
     "icon": "packaging/icon.png",
     "license": "MIT",
