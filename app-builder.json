@@ -1,6 +1,6 @@
 {
   "package_name": "planes-overhead",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "app_name": "Planes Overhead",
   "bin_name": "planes-overhead",
   "description": "Live flights around your house on the CardputerZero",
